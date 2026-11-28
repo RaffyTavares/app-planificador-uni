@@ -27,6 +27,8 @@ function esquema(string $driver): array
 /** Columnas añadidas en versiones posteriores: se agregan a las tablas existentes. */
 const COLUMNAS_NUEVAS = [
     'usuarios' => ['perfil' => 'TEXT NULL'],
+    'push_suscripciones' => ['dispositivo' => 'VARCHAR(80) NULL', 'ultimo_envio' => 'DATETIME NULL', 'ultimo_codigo' => 'SMALLINT NULL', 'ultimo_id' => 'INTEGER NOT NULL DEFAULT 0'],
+    'notificaciones' => ['vista' => 'TINYINT NOT NULL DEFAULT 0'],
 ];
 
 function aplicar_esquema(PDO $pdo, string $driver): int

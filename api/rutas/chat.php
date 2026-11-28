@@ -10,6 +10,7 @@
  *   DELETE chat/{id}                  → eliminar
  *   POST   chat/{id}/enviar           → envía un mensaje; responde con text/event-stream
  *   POST   chat/{id}/propuestas       → { mensajeId, indice, accion: aceptar|descartar }
+ *   POST   chat/adjuntos              → sube un archivo desde el dispositivo (multipart, campo «archivo»)
  *
  * El asistente LEE los datos con herramientas y solo PROPONE cambios (tareas,
  * tarjetas, notas): se guardan únicamente si el estudiante pulsa "Crear".
@@ -31,9 +32,7 @@ use Anthropic\Core\Exceptions\RateLimitException;
 use Anthropic\Lib\Streaming\MessageAccumulator;
 
 const CHAT_TITULO_NUEVO = 'Nueva conversación';
-const CHAT_MAX_VUELTAS = 12;          // llamadas al modelo por mensaje (bucle de herramientas)
-const CHAT_MAX_FILAS = 400;          // filas de historial por conversación
-const CHAT_MAX_MENSAJES_HORA = 60;   // mensajes del estudiante por hora
+// Límites y ajustes: config.php → 'ia' (ver chat_cfg)
 
 const CHAT_SISTEMA = <<<TXT
 Eres el asistente académico de EduGestor Pro: tutor, compañero de estudio e investigador para estudiantes universitarios. Hablas en español, con tuteo, de forma cercana, clara y útil. Tu meta es que el estudiante apruebe, entregue a tiempo y, sobre todo, aprenda.
@@ -80,13 +79,18 @@ function ruta_chat(string $m, string $recurso, ?string $id, ?string $accion): vo
 
     if ($id === null) {
         if ($m === 'GET') {
-            responder(['conversaciones' => array_map('s_conversacion', filas('SELECT * FROM chat_conversaciones WHERE usuario_id = ? ORDER BY actualizado_en DESC, id DESC LIMIT 100', [$u]))]);
+            responder(['conversaciones' => array_map('s_conversacion', filas('SELECT * FROM chat_conversaciones WHERE usuario_id = ? ORDER BY actualizado_en DESC, id DESC LIMIT 100', [$u])), 'uso' => chat_uso($u)]);
         }
         if ($m === 'POST') {
             $titulo = texto(entrada(), 'titulo', 160, false) ?? CHAT_TITULO_NUEVO;
             $cid = insertar('chat_conversaciones', ['usuario_id' => $u, 'titulo' => $titulo, 'creado_en' => ahora(), 'actualizado_en' => ahora()]);
             responder(s_conversacion(fila('SELECT * FROM chat_conversaciones WHERE id = ?', [$cid])), 201);
         }
+        fallar('Ruta no encontrada.', 404);
+    }
+
+    if ($id === 'adjuntos') {
+        if ($m === 'POST' && $accion === null) chat_subir_adjunto($u);
         fallar('Ruta no encontrada.', 404);
     }
 
@@ -221,12 +225,14 @@ function chat_enviar(int $u, array $c): never
     $modo = (string) ($d['modo'] ?? 'general');
     if (!array_key_exists($modo, CHAT_MODOS)) $modo = 'general';
     $ids = array_values(array_unique(array_map('intval', (array) ($d['archivos'] ?? []))));
-    if (count($ids) > 5) fallar('Puedes adjuntar como máximo 5 archivos por mensaje.', 422);
+    $subidas = array_values(array_unique(array_map('intval', (array) ($d['subidas'] ?? []))));
+    $maxAdj = chat_cfg('adjuntos_por_mensaje');
+    if ($maxAdj && count($ids) + count($subidas) > $maxAdj) fallar("Puedes adjuntar como máximo $maxAdj archivos por mensaje.", 422);
 
-    $hace1h = date('Y-m-d H:i:s', strtotime('-1 hour'));
-    $recientes = (int) valor("SELECT COUNT(*) FROM chat_mensajes m JOIN chat_conversaciones c ON c.id = m.conversacion_id WHERE c.usuario_id = ? AND m.tipo = 'usuario' AND m.creado_en > ?", [$u, $hace1h]);
-    if ($recientes >= CHAT_MAX_MENSAJES_HORA) fallar('Has enviado muchos mensajes en la última hora. Descansa un poco y vuelve a intentarlo.', 429);
-    if ((int) valor('SELECT COUNT(*) FROM chat_mensajes WHERE conversacion_id = ?', [$c['id']]) > CHAT_MAX_FILAS) {
+    $uso = chat_uso($u);
+    chat_verificar_limites($uso);
+    $maxConv = chat_cfg('mensajes_por_conversacion');
+    if ($maxConv && (int) valor("SELECT COUNT(*) FROM chat_mensajes WHERE conversacion_id = ? AND tipo = 'usuario'", [$c['id']]) >= $maxConv) {
         fallar('Esta conversación ya es muy larga. Empieza una nueva para seguir.', 422);
     }
 
@@ -237,13 +243,27 @@ function chat_enviar(int $u, array $c): never
         $a = propio('archivos', $aid, 'El archivo adjunto no existe.');
         $esPdf = $a['mime'] === 'application/pdf';
         $esImg = in_array($a['mime'], ['image/png', 'image/jpeg', 'image/gif', 'image/webp'], true);
-        if (!$esPdf && !$esImg) fallar("«{$a['nombre']}» no se puede leer: adjunta PDF o imágenes (PNG, JPG, GIF, WebP).", 415);
-        if ($a['tamano'] > ($esPdf ? 30 : 5) * 1048576) fallar("«{$a['nombre']}» es demasiado grande para el asistente (máx. " . ($esPdf ? '30' : '5') . ' MB).', 413);
+        if (!$esPdf && !$esImg) {
+            // Word o texto guardado en una materia: se extrae el texto y se envía como documento
+            $ruta = ruta_archivo((int) $a['usuario_id'], $a['ruta']);
+            if (!is_file($ruta)) fallar("«{$a['nombre']}» ya no está disponible en el servidor.", 410);
+            [$txt] = chat_extraer_texto($ruta, $a['nombre'], $a['mime'], (int) $a['tamano']);
+            $bloques[] = ['type' => 'document', 'source' => ['type' => 'text', 'media_type' => 'text/plain', 'data' => $txt], 'title' => mb_substr($a['nombre'], 0, 200)];
+            $adjuntos[] = ['archivoId' => (int) $a['id'], 'nombre' => $a['nombre'], 'mime' => $a['mime']];
+            continue;
+        }
+        $mb = chat_cfg($esPdf ? 'adjunto_pdf_mb' : 'adjunto_imagen_mb');
+        if ($mb && $a['tamano'] > $mb * 1048576) fallar("«{$a['nombre']}» es demasiado grande para el asistente (máx. $mb MB).", 413);
         $fileId = chat_file_id($a);
         $bloques[] = $esPdf
             ? ['type' => 'document', 'source' => ['type' => 'file', 'file_id' => $fileId], 'title' => mb_substr($a['nombre'], 0, 200)]
             : ['type' => 'image', 'source' => ['type' => 'file', 'file_id' => $fileId]];
         $adjuntos[] = ['archivoId' => (int) $a['id'], 'nombre' => $a['nombre'], 'mime' => $a['mime']];
+    }
+    foreach ($subidas as $sid) {
+        $s = propio('chat_subidas', $sid, 'Un archivo adjunto ya no está disponible. Vuelve a adjuntarlo.');
+        $bloques[] = chat_bloque_subida($s);
+        $adjuntos[] = ['subidaId' => (int) $s['id'], 'nombre' => $s['nombre'], 'mime' => $s['mime']];
     }
     $bloques[] = ['type' => 'text', 'text' => chat_contexto($u, $modo)];
     $bloques[] = ['type' => 'text', 'text' => $texto];
@@ -271,8 +291,8 @@ function chat_enviar(int $u, array $c): never
     flush();
 
     try {
-        chat_bucle($u, (int) $c['id']);
-        sse('fin', ['titulo' => $titulo]);
+        chat_bucle($u, (int) $c['id'], $uso);
+        sse('fin', ['titulo' => $titulo, 'uso' => chat_uso($u)]);
     } catch (Throwable $e) {
         sse('error', ['mensaje' => chat_mensaje_error($e)]);
         error_log('[EduGestor] chat: ' . $e::class . ': ' . $e->getMessage());
@@ -288,14 +308,20 @@ function sse(string $evento, array $datos): void
 }
 
 /** Bucle del modelo: transmite el texto y ejecuta herramientas hasta que termina. */
-function chat_bucle(int $u, int $conv): void
+function chat_bucle(int $u, int $conv, array $uso): void
 {
     $cliente = chat_cliente();
-    $herramientas = chat_definiciones();
+    // Búsquedas web: se quitan si el estudiante ya llegó a su límite del día
+    $restantes = $uso['busquedasDia'] ? max(0, $uso['busquedasDia'] - $uso['busquedasHoy']) : null;
+    $herramientas = chat_definiciones($restantes === 0 ? 0 : $restantes);
+    if ($restantes === 0 && chat_cfg('web', true)) {
+        sse('aviso', ['mensaje' => 'Llegaste al límite de búsquedas en internet de hoy: esta respuesta no consultará la web.']);
+    }
+    $pasos = max(1, (int) chat_cfg('pasos_por_mensaje', 12));
 
-    for ($vuelta = 0; $vuelta < CHAT_MAX_VUELTAS; $vuelta++) {
+    for ($vuelta = 0; $vuelta < $pasos; $vuelta++) {
         $stream = $cliente->beta->messages->createStream(
-            maxTokens: 32000,
+            maxTokens: max(1024, (int) chat_cfg('max_tokens', 32000)),
             messages: chat_historial_api($conv),
             model: (string) config('ia.modelo'),
             cacheControl: ['type' => 'ephemeral'],
@@ -318,6 +344,7 @@ function chat_bucle(int $u, int $conv): void
             if (connection_aborted()) return; // el estudiante pulsó "Detener": no se guarda esta respuesta a medias
         }
         $msg = $acc->message();
+        chat_registrar_uso($u, $conv, $msg);
 
         if ($msg->stopReason === 'refusal') {
             sse('error', ['mensaje' => 'El asistente no puede ayudar con esta solicitud.']);
@@ -371,6 +398,138 @@ function chat_guardar(int $conv, string $rol, string $tipo, array $bloques, ?arr
         'extras' => $extras ? json_encode($extras, JSON_UNESCAPED_UNICODE) : null,
         'creado_en' => ahora(),
     ]);
+}
+
+/* =====================================================================
+   ADJUNTOS DESDE EL DISPOSITIVO
+   ===================================================================== */
+const CHAT_IMAGENES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+const CHAT_EXT_TEXTO = ['txt', 'md', 'csv', 'tsv', 'json', 'xml', 'html', 'htm', 'css', 'js', 'ts', 'jsx', 'tsx', 'py', 'java', 'c', 'h', 'cpp', 'hpp',
+    'cs', 'php', 'sql', 'rb', 'go', 'rs', 'kt', 'swift', 'm', 'r', 'sh', 'bat', 'ps1', 'yml', 'yaml', 'ini', 'tex', 'ipynb', 'log'];
+const CHAT_MAX_TEXTO = 400000; // caracteres de texto extraído por archivo
+
+function chat_subir_adjunto(int $u): never
+{
+    if (!config('ia.api_key')) fallar('El asistente con IA no está activado en este servidor.', 503);
+    $f = $_FILES['archivo'] ?? null;
+    if (!$f || is_array($f['error'])) fallar('No se recibió ningún archivo.', 422);
+    match ($f['error']) {
+        UPLOAD_ERR_OK => null,
+        UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE => fallar('El archivo es demasiado grande para el servidor.', 413),
+        UPLOAD_ERR_PARTIAL => fallar('La subida se interrumpió. Inténtalo de nuevo.', 422),
+        UPLOAD_ERR_NO_FILE => fallar('No se recibió ningún archivo.', 422),
+        default => fallar('El servidor no pudo recibir el archivo.', 500),
+    };
+    if ($f['size'] <= 0 || !is_uploaded_file($f['tmp_name'])) fallar('El archivo está vacío.', 422);
+
+    $nombre = mb_substr(trim(preg_replace('/[\x00-\x1f\/\\\\]+/u', '', basename((string) $f['name']))) ?: 'archivo', 0, 200);
+    $mime = (new finfo(FILEINFO_MIME_TYPE))->file($f['tmp_name']) ?: 'application/octet-stream';
+    $tam = (int) $f['size'];
+
+    $fila = ['usuario_id' => $u, 'nombre' => $nombre, 'mime' => $mime, 'tamano' => $tam, 'creado_en' => ahora()];
+    if ($mime === 'application/pdf' || in_array($mime, CHAT_IMAGENES, true)) {
+        $esPdf = $mime === 'application/pdf';
+        $mb = chat_cfg($esPdf ? 'adjunto_pdf_mb' : 'adjunto_imagen_mb');
+        if ($mb && $tam > $mb * 1048576) fallar("«{$nombre}» es demasiado grande para el asistente (máx. $mb MB).", 413);
+        try {
+            $r = chat_cliente()->files->upload(file: FileParam::fromResource(fopen($f['tmp_name'], 'rb'), $nombre, $mime));
+        } catch (Throwable $e) {
+            error_log('[EduGestor] files.upload (chat): ' . $e->getMessage());
+            fallar(chat_mensaje_error($e), 502);
+        }
+        $fila['file_id'] = $r->id;
+    } else {
+        [$fila['texto'], $fila['mime']] = chat_extraer_texto($f['tmp_name'], $nombre, $mime, $tam);
+    }
+    $id = insertar('chat_subidas', $fila);
+    responder(['subida' => ['id' => $id, 'nombre' => $nombre, 'mime' => $fila['mime'], 'tamano' => $tam]], 201);
+}
+
+/**
+ * Texto legible de un Word (.docx) o de un archivo de texto/código. Devuelve [texto, mime].
+ * Falla con un mensaje claro si el formato no se puede leer como texto.
+ */
+function chat_extraer_texto(string $ruta, string $nombre, string $mime, int $tam): array
+{
+    $ext = strtolower(pathinfo($nombre, PATHINFO_EXTENSION));
+    if ($ext === 'docx') {
+        $mb = chat_cfg('adjunto_word_mb');
+        if ($mb && $tam > $mb * 1048576) fallar("«{$nombre}» es demasiado grande (máx. $mb MB).", 413);
+        $texto = chat_texto_docx($ruta);
+        $mime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    } elseif (in_array($ext, CHAT_EXT_TEXTO, true) || str_starts_with($mime, 'text/')) {
+        $mb = chat_cfg('adjunto_texto_mb');
+        if ($mb && $tam > $mb * 1048576) fallar("«{$nombre}» es demasiado grande para leerlo como texto (máx. $mb MB).", 413);
+        $texto = chat_a_utf8((string) file_get_contents($ruta));
+        $mime = 'text/plain';
+    } elseif (in_array($ext, ['doc', 'ppt', 'pptx', 'xls', 'xlsx', 'odt', 'odp', 'ods', 'rtf', 'pages', 'key'], true)) {
+        fallar("El asistente aún no lee archivos .$ext («{$nombre}»). Guárdalo como PDF (Archivo → Guardar como → PDF) y adjúntalo de nuevo.", 415);
+    } else {
+        fallar("«{$nombre}» no se puede leer. Adjunta PDF, imágenes (PNG, JPG, GIF, WebP), Word (.docx) o archivos de texto y código.", 415);
+    }
+    if (trim($texto) === '') fallar("«{$nombre}» no tiene texto que se pueda leer.", 422);
+    if (mb_strlen($texto) > CHAT_MAX_TEXTO) {
+        $texto = mb_substr($texto, 0, CHAT_MAX_TEXTO) . "\n\n[… el archivo continúa, pero se recortó por ser muy largo]";
+    }
+    return [$texto, $mime];
+}
+
+/** Bloque de contenido para la API a partir de un archivo subido al chat. */
+function chat_bloque_subida(array $s): array
+{
+    $titulo = mb_substr($s['nombre'], 0, 200);
+    if ($s['file_id']) {
+        return $s['mime'] === 'application/pdf'
+            ? ['type' => 'document', 'source' => ['type' => 'file', 'file_id' => $s['file_id']], 'title' => $titulo]
+            : ['type' => 'image', 'source' => ['type' => 'file', 'file_id' => $s['file_id']]];
+    }
+    return ['type' => 'document', 'source' => ['type' => 'text', 'media_type' => 'text/plain', 'data' => (string) $s['texto']], 'title' => $titulo];
+}
+
+/** Convierte a UTF-8 un texto que puede venir en Windows-1252 / ISO-8859-1 (frecuente en archivos de Windows). */
+function chat_a_utf8(string $t): string
+{
+    if (str_starts_with($t, "\xEF\xBB\xBF")) $t = substr($t, 3);
+    if (!mb_check_encoding($t, 'UTF-8')) $t = mb_convert_encoding($t, 'UTF-8', 'Windows-1252');
+    return str_replace("\r\n", "\n", $t);
+}
+
+/** Texto de un .docx (Word): lee word/document.xml del ZIP y conserva párrafos, saltos y tablas. */
+function chat_texto_docx(string $ruta): string
+{
+    $xml = null;
+    if (class_exists('ZipArchive')) {
+        $z = new ZipArchive();
+        if ($z->open($ruta) === true) { $xml = $z->getFromName('word/document.xml') ?: null; $z->close(); }
+    }
+    $xml ??= zip_leer_entrada($ruta, 'word/document.xml');
+    if (!$xml) fallar('No se pudo leer el documento de Word. Guárdalo como PDF y adjúntalo de nuevo.', 422);
+    $xml = preg_replace(['#</w:p>#', '#<w:tab/>#', '#<w:br[^>]*/>#', '#</w:tc>#'], ["\n", "\t", "\n", "\t"], $xml);
+    $texto = html_entity_decode(strip_tags($xml), ENT_QUOTES | ENT_XML1, 'UTF-8');
+    $texto = preg_replace(["/\n\t/", "/\t\n/"], ["\t", "\n"], $texto); // celdas de una fila en la misma línea
+    return trim(preg_replace("/\n{3,}/", "\n\n", $texto));
+}
+
+/** Lector mínimo de ZIP (por si el servidor no tiene la extensión zip): devuelve una entrada o null. */
+function zip_leer_entrada(string $ruta, string $buscada): ?string
+{
+    $datos = @file_get_contents($ruta);
+    if ($datos === false || strlen($datos) < 22) return null;
+    $fin = strrpos($datos, "PK\x05\x06");
+    if ($fin === false) return null;
+    $eocd = unpack('vdisco/vdiscoDir/ventradasDisco/ventradas/Vtamano/Voffset', substr($datos, $fin + 4, 16));
+    $p = $eocd['offset'];
+    for ($i = 0; $i < $eocd['entradas'] && $p + 46 <= strlen($datos); $i++) {
+        if (substr($datos, $p, 4) !== "PK\x01\x02") return null;
+        $h = unpack('vhecho/vnecesita/vbandera/vmetodo/vhora/vfecha/Vcrc/Vcomprimido/Voriginal/vlargoNombre/vlargoExtra/vlargoComent/vdisco/vintAttr/VextAttr/Voffset', substr($datos, $p + 4, 42));
+        $nombre = substr($datos, $p + 46, $h['largoNombre']);
+        $p += 46 + $h['largoNombre'] + $h['largoExtra'] + $h['largoComent'];
+        if ($nombre !== $buscada) continue;
+        $l = unpack('vlargoNombre/vlargoExtra', substr($datos, $h['offset'] + 26, 4));
+        $crudo = substr($datos, $h['offset'] + 30 + $l['largoNombre'] + $l['largoExtra'], $h['comprimido']);
+        return match ($h['metodo']) { 0 => $crudo, 8 => @gzinflate($crudo) ?: null, default => null };
+    }
+    return null;
 }
 
 function chat_file_id(array $a): string
@@ -437,7 +596,78 @@ function chat_fuentes_de(array $bloques): array
     return array_values($fuentes);
 }
 
-function chat_definiciones(): array
+/* =====================================================================
+   AJUSTES Y LÍMITES DE USO (config.php → ia)
+   ===================================================================== */
+function chat_cfg(string $clave, mixed $defecto = 0): mixed
+{
+    $v = config("ia.$clave");
+    return $v ?? $defecto;
+}
+
+/** Uso de hoy del estudiante y sus límites (0 = sin límite). */
+function chat_uso(int $u): array
+{
+    $hoy = date('Y-m-d 00:00:00');
+    $email = (string) valor('SELECT email FROM usuarios WHERE id = ?', [$u]);
+    $exento = in_array(mb_strtolower($email), array_map('mb_strtolower', (array) chat_cfg('sin_limites', [])), true);
+    $mensajes = fn(string $desde) => (int) valor("SELECT COUNT(*) FROM chat_mensajes m JOIN chat_conversaciones c ON c.id = m.conversacion_id
+        WHERE c.usuario_id = ? AND m.tipo = 'usuario' AND m.creado_en >= ?", [$u, $desde]);
+    $t = fila('SELECT COALESCE(SUM(tokens_entrada + tokens_cache_escritura + tokens_salida), 0) AS tokens, COALESCE(SUM(busquedas), 0) AS busquedas
+        FROM ia_uso WHERE usuario_id = ? AND creado_en >= ?', [$u, $hoy]) ?? ['tokens' => 0, 'busquedas' => 0];
+    $lim = fn(string $k) => $exento ? 0 : max(0, (int) chat_cfg($k));
+    return [
+        'exento' => $exento,
+        'mensajesHora' => $mensajes(date('Y-m-d H:i:s', time() - 3600)), 'mensajesPorHora' => $lim('mensajes_por_hora'),
+        'mensajesHoy' => $mensajes($hoy), 'mensajesDia' => $lim('mensajes_por_dia'),
+        'tokensHoy' => (int) $t['tokens'], 'tokensDia' => $lim('tokens_por_dia'),
+        'busquedasHoy' => (int) $t['busquedas'], 'busquedasDia' => $lim('busquedas_por_dia'),
+        'adjuntosPorMensaje' => (int) chat_cfg('adjuntos_por_mensaje', 5) ?: 5,
+    ];
+}
+
+function chat_verificar_limites(array $uso): void
+{
+    if ($uso['mensajesPorHora'] && $uso['mensajesHora'] >= $uso['mensajesPorHora']) {
+        fallar('Has enviado muchos mensajes en la última hora. Descansa un poco y vuelve a intentarlo.', 429);
+    }
+    if ($uso['mensajesDia'] && $uso['mensajesHoy'] >= $uso['mensajesDia']) {
+        $n = $uso['mensajesDia'];
+        fallar("Llegaste al límite de $n " . ($n === 1 ? 'mensaje' : 'mensajes') . ' del asistente por hoy. Mañana podrás seguir.', 429);
+    }
+    if ($uso['tokensDia'] && $uso['tokensHoy'] >= $uso['tokensDia']) {
+        fallar('Llegaste al límite de uso del asistente por hoy. Mañana podrás seguir.', 429);
+    }
+    $servidor = (int) chat_cfg('tokens_por_dia_servidor');
+    if ($servidor && !$uso['exento']) {
+        $total = (int) valor('SELECT COALESCE(SUM(tokens_entrada + tokens_cache_escritura + tokens_salida), 0) FROM ia_uso WHERE creado_en >= ?', [date('Y-m-d 00:00:00')]);
+        if ($total >= $servidor) fallar('El asistente alcanzó su límite de uso de hoy en este servidor. Vuelve a intentarlo mañana.', 429);
+    }
+}
+
+/** Guarda lo que consumió una llamada al modelo. */
+function chat_registrar_uso(int $u, int $conv, object $msg): void
+{
+    $us = $msg->usage ?? null;
+    if (!$us) return;
+    try {
+        insertar('ia_uso', [
+            'usuario_id' => $u, 'conversacion_id' => $conv,
+            'tokens_entrada' => (int) ($us->inputTokens ?? 0),
+            'tokens_salida' => (int) ($us->outputTokens ?? 0),
+            'tokens_cache_lectura' => (int) ($us->cacheReadInputTokens ?? 0),
+            'tokens_cache_escritura' => (int) ($us->cacheCreationInputTokens ?? 0),
+            'busquedas' => (int) ($us->serverToolUse->webSearchRequests ?? 0),
+            'paginas' => (int) ($us->serverToolUse->webFetchRequests ?? 0),
+            'creado_en' => ahora(),
+        ]);
+    } catch (Throwable $e) {
+        error_log('[EduGestor] ia_uso: ' . $e->getMessage()); // no interrumpe la respuesta
+    }
+}
+
+/** @param ?int $busquedasRestantes null = sin límite diario; 0 = sin web en esta respuesta */
+function chat_definiciones(?int $busquedasRestantes = null): array
 {
     $nullInt = ['type' => ['integer', 'null'], 'description' => 'Id de la materia (de ver_materias) o null para todas/ninguna'];
     $obj = fn(array $props, string $desc, string $nombre) => [
@@ -481,10 +711,11 @@ function chat_definiciones(): array
             'contenido' => ['type' => 'string'],
             'materia_id' => $nullInt,
         ], 'Propone guardar una nota (apunte), por ejemplo un resumen. El estudiante debe confirmarla.', 'proponer_nota'),
-    ], config('ia.web') === false ? [] : [
+    ], (config('ia.web') === false || $busquedasRestantes === 0) ? [] : [
         // Herramientas del servidor de Anthropic: buscan y leen la web (con filtrado dinámico)
-        ['type' => 'web_search_20260209', 'name' => 'web_search', 'max_uses' => (int) (config('ia.web_max_busquedas') ?: 5)],
-        ['type' => 'web_fetch_20260209', 'name' => 'web_fetch', 'max_uses' => (int) (config('ia.web_max_paginas') ?: 5)],
+        ['type' => 'web_search_20260209', 'name' => 'web_search',
+            'max_uses' => max(1, min((int) (chat_cfg('web_max_busquedas') ?: 5), $busquedasRestantes ?? PHP_INT_MAX))],
+        ['type' => 'web_fetch_20260209', 'name' => 'web_fetch', 'max_uses' => max(1, (int) (chat_cfg('web_max_paginas') ?: 5))],
     ]);
 }
 
@@ -622,7 +853,7 @@ function chat_ejecutar(int $u, string $nombre, array $in): array
             if (($mid = chat_materia($u, $in['materia_id'] ?? null)) !== null) { $sql .= ' AND a.materia_id = ?'; $p[] = $mid; }
             return ['archivos' => array_map(fn($a) => ['nombre' => $a['nombre'], 'materia' => $a['materia'], 'categoria' => $a['categoria'], 'tipo' => $a['mime'], 'kb' => (int) round($a['tamano'] / 1024), 'subido' => substr($a['creado_en'], 0, 10)],
                 filas($sql . ' ORDER BY a.id DESC LIMIT 60', $p)),
-                'nota' => 'Para leer el contenido de un PDF o imagen, el estudiante debe adjuntarlo con el botón del clip en el chat.'];
+                'nota' => 'Para leer el contenido de un archivo (PDF, imagen, Word .docx o texto), el estudiante debe adjuntarlo con el botón del clip en el chat: puede elegirlo de sus materias o subirlo desde su dispositivo.'];
 
         case 'ver_estudio':
             $dias = [];

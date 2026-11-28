@@ -225,6 +225,10 @@ CREATE TABLE push_suscripciones (
     endpoint TEXT NOT NULL,
     p256dh VARCHAR(255) NOT NULL,
     auth VARCHAR(255) NOT NULL,
+    dispositivo VARCHAR(80) NULL,
+    ultimo_envio DATETIME NULL,
+    ultimo_codigo SMALLINT NULL,
+    ultimo_id INTEGER NOT NULL DEFAULT 0,
     creado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE CASCADE
 );
@@ -237,6 +241,7 @@ CREATE TABLE notificaciones (
     cuerpo VARCHAR(255) NOT NULL,
     url VARCHAR(255) NULL,
     entregada TINYINT NOT NULL DEFAULT 0,
+    vista TINYINT NOT NULL DEFAULT 0,
     creada_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE (usuario_id, clave),
     FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE CASCADE
@@ -272,6 +277,38 @@ CREATE TABLE chat_mensajes (
     FOREIGN KEY (conversacion_id) REFERENCES chat_conversaciones(id) ON DELETE CASCADE
 );
 CREATE INDEX idx_chat_mensajes ON chat_mensajes (conversacion_id, id);
+
+-- Consumo del asistente por respuesta (para los límites diarios de config.php → ia)
+CREATE TABLE ia_uso (
+    id INTEGER PRIMARY KEY AUTO_INCREMENT,
+    usuario_id INTEGER NOT NULL,
+    conversacion_id INTEGER NULL,
+    tokens_entrada INTEGER NOT NULL DEFAULT 0,
+    tokens_salida INTEGER NOT NULL DEFAULT 0,
+    tokens_cache_lectura INTEGER NOT NULL DEFAULT 0,
+    tokens_cache_escritura INTEGER NOT NULL DEFAULT 0,
+    busquedas INTEGER NOT NULL DEFAULT 0,
+    paginas INTEGER NOT NULL DEFAULT 0,
+    creado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE CASCADE
+);
+CREATE INDEX idx_ia_uso_usuario ON ia_uso (usuario_id, creado_en);
+CREATE INDEX idx_ia_uso_fecha ON ia_uso (creado_en);
+
+-- Archivos adjuntados en el chat desde el dispositivo (no pertenecen a ninguna materia).
+-- PDF e imágenes se guardan en la Files API de Anthropic (file_id); texto, código y Word, como texto.
+CREATE TABLE chat_subidas (
+    id INTEGER PRIMARY KEY AUTO_INCREMENT,
+    usuario_id INTEGER NOT NULL,
+    nombre VARCHAR(255) NOT NULL,
+    mime VARCHAR(120) NOT NULL,
+    tamano INTEGER NOT NULL,
+    file_id VARCHAR(120) NULL,
+    texto MEDIUMTEXT NULL,
+    creado_en DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE CASCADE
+);
+CREATE INDEX idx_chat_subidas_usuario ON chat_subidas (usuario_id);
 
 CREATE TABLE chat_archivos (
     archivo_id INTEGER PRIMARY KEY,

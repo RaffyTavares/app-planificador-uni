@@ -6,17 +6,93 @@ import { pageHead, render, toast, toastError, field, mostrarErrorForm, confirmDi
 import { accion } from '../acciones.js';
 import { api } from '../api.js';
 import { exportarRespaldo, cargarDemo, borrarSemestre } from '../datos.js';
-import { estadoPush, activarPush, desactivarPush } from '../push.js';
+import { estadoPush, activarPush, desactivarPush, entorno, vigilarPermiso, listarDispositivos, quitarDispositivo, registrarEste, probarLocal } from '../push.js';
 import { buscarAhora, versionActual } from '../actualizacion.js';
 
 let push = { soportado: false, permiso: 'default', suscrito: false };
 let version = '…';
+let pushAviso = '';   // explicación del último intento de activar (bloqueado, sin respuesta…)
+let vigilando = false;
+let dispositivos = null; // dispositivos con avisos de la cuenta (null = cargando)
 
 export default {
     titulo: 'Ajustes',
     render: renderAjustes,
-    async alEntrar() { [push, version] = await Promise.all([estadoPush(), versionActual()]); render(); },
+    async alEntrar() {
+        [push, version] = await Promise.all([estadoPush(), versionActual()]);
+        if (!vigilando) {
+            vigilando = true;
+            // Si desbloqueas el permiso desde el candado, la tarjeta se actualiza sola
+            vigilarPermiso(async () => {
+                push = await estadoPush();
+                if (push.permiso !== 'denied') pushAviso = '';
+                if (location.hash.startsWith('#/ajustes')) render();
+            });
+        }
+        render();
+        if (push.soportado && app.pushKey) cargarDispositivos();
+    },
 };
+
+/** Qué significa el resultado del último envío a un dispositivo. */
+function estadoEnvio(d) {
+    const c = d.ultimoCodigo;
+    if (c === null) return { tono: 'tone-muted', texto: 'Aún no se le ha enviado ningún aviso' };
+    const cuando = d.ultimoEnvio ? ` · ${d.ultimoEnvio.slice(0, 16).replace('T', ' ')}` : '';
+    if (c >= 200 && c < 300) return { tono: 'tone-live', texto: `Último aviso entregado${cuando}` };
+    const motivo = c === 403 || c === 401 ? 'la suscripción se creó con otras claves; ábrela en ese dispositivo para renovarla'
+        : c === 0 ? 'el servidor no pudo conectar con el servicio de avisos' : c === -1 ? 'error al preparar el aviso' : `código ${c}`;
+    return { tono: 'tone-accent', texto: `Falló el último envío (${motivo})${cuando}` };
+}
+
+/** El navegador tiene suscripción pero el servidor no la conoce. */
+const noRegistrado = () => push.suscrito && Array.isArray(dispositivos) && !dispositivos.some(d => d.actual);
+
+function listaDispositivos() {
+    if (dispositivos === null) return '<p class="muted small">Cargando dispositivos…</p>';
+    if (!dispositivos.length) return '<p class="muted small">Ningún dispositivo tiene los avisos activados en esta cuenta. Actívalos en cada uno (móvil, tableta y PC) desde esta misma pantalla.</p>';
+    return `<h3 class="small" style="margin-top:var(--s-4)">Dispositivos que reciben avisos (${dispositivos.length})</h3>
+        <ul class="push-dispositivos">
+            ${dispositivos.map(d => {
+                const e = estadoEnvio(d);
+                return `<li>
+                    <span class="push-disp-info">
+                        <strong class="small">${esc(d.nombre)}${d.actual ? ' <span class="pill tone-accent">Este dispositivo</span>' : ''}</strong>
+                        <span class="pill pill-texto ${e.tono}">${esc(e.texto)}</span>
+                    </span>
+                    <button class="btn btn-ghost btn-sm" type="button" data-action="push-quitar" data-id="${d.id}">Quitar</button>
+                </li>`;
+            }).join('')}
+        </ul>
+        <p class="muted small" style="margin-top:var(--s-2)">¿Falta alguno? Ábrelo, entra en Ajustes y pulsa «Activar notificaciones». Cada dispositivo y cada navegador se activa por separado.</p>`;
+}
+
+async function cargarDispositivos() {
+    try { dispositivos = await listarDispositivos(); } catch { dispositivos = []; }
+    if (location.hash.startsWith('#/ajustes')) render();
+}
+
+/** Pasos para desbloquear el permiso según el navegador y si la app está instalada. */
+function pasosDesbloqueo() {
+    const { navegador, instalada, movil } = entorno();
+    let pasos;
+    if (movil && /iPhone|iPad|iPod|Macintosh/.test(navigator.userAgent)) {
+        pasos = ['Abre <strong>Ajustes</strong> del iPhone → <strong>Notificaciones</strong>.', 'Busca <strong>EduGestor</strong> y activa <strong>Permitir notificaciones</strong>.', 'Vuelve a la app.'];
+    } else if (movil) {
+        pasos = ['Mantén pulsado el icono de la app (o de Chrome) → <strong>Información de la app</strong>.', 'Entra en <strong>Notificaciones</strong> y actívalas.', 'Vuelve a la app y pulsa «Ya lo permití, revisar».'];
+    } else if (navegador === 'firefox') {
+        pasos = ['Pulsa el icono que está a la izquierda de la dirección de la página.', 'Junto a <strong>Enviar notificaciones · Bloqueado</strong>, pulsa la <strong>✕</strong>.', 'Recarga la página y pulsa «Activar notificaciones»: Firefox volverá a preguntar.'];
+    } else if (navegador === 'safari') {
+        pasos = ['Menú <strong>Safari → Configuración → Sitios web → Notificaciones</strong>.', `Busca <strong>${esc(location.hostname)}</strong> y elige <strong>Permitir</strong>.`, 'Recarga la página.'];
+    } else if (instalada) {
+        const menu = navegador === 'edge' ? '<strong>⋯</strong> (arriba a la derecha) → <strong>Permisos de la aplicación</strong>' : '<strong>⋮</strong> (arriba a la derecha) → <strong>Información de la app</strong> → <strong>Configuración</strong>';
+        pasos = [`En la ventana de la app, pulsa ${menu}.`, 'En <strong>Notificaciones</strong>, elige <strong>Permitir</strong>.', 'Cierra la app, ábrela de nuevo y pulsa «Activar notificaciones».'];
+    } else {
+        const candado = navegador === 'edge' ? 'el <strong>candado</strong> a la izquierda de la dirección → <strong>Permisos para este sitio</strong>' : 'el icono a la izquierda de la dirección (<strong>candado</strong> o <strong>ajustes</strong>)';
+        pasos = [`Pulsa ${candado}.`, 'En <strong>Notificaciones</strong>, elige <strong>Permitir</strong> (o actívalas).', 'Recarga la página y pulsa «Activar notificaciones».'];
+    }
+    return `<ol class="muted small" style="padding-left:1.2em;display:grid;gap:4px">${pasos.map(p => `<li>${p}</li>`).join('')}</ol>`;
+}
 
 /* Plantillas de escala habituales (notas sobre 100) */
 const PLANTILLAS_ESCALA = {
@@ -86,11 +162,19 @@ function renderAjustes() {
                 <h2>${icon('bell')}Notificaciones</h2>
                 ${!push.soportado ? '<p class="muted">Este navegador no admite notificaciones push. Prueba con Chrome, Edge o Firefox, o instala la app.</p>'
             : !app.pushKey ? '<p class="muted">El servidor aún no tiene configuradas las notificaciones push (ejecuta <code>php db/instalar.php --vapid</code>).</p>'
-                : push.permiso === 'denied' ? '<p class="form-alert">Bloqueaste las notificaciones para este sitio. Actívalas desde la configuración del navegador (icono del candado).</p>'
+                : push.permiso === 'denied' ? `<p class="form-alert">${esc(pushAviso || 'El navegador tiene bloqueadas las notificaciones de este sitio y ya no vuelve a preguntar.')}</p>
+                       ${pasosDesbloqueo()}
+                       <div class="form-actions"><button class="btn btn-ghost btn-sm" type="button" data-action="push-revisar">Ya lo permití, revisar</button></div>`
                     : `<p class="muted small">Te avisamos 15 minutos antes de cada clase, la noche anterior a tus entregas, 3 días y 1 día antes de cada examen, y cuando tengas tarjetas para repasar, aunque la app esté cerrada.</p>
-                       <div class="form-actions">${push.suscrito
-                        ? `<span class="pill tone-live">Activadas en este dispositivo</span><button class="btn btn-ghost btn-sm" type="button" data-action="push-prueba">Enviar prueba</button><button class="btn btn-ghost btn-sm" type="button" data-action="push-off">Desactivar</button>`
-                        : `<button class="btn btn-primary" type="button" data-action="push-on">${icon('bell')}Activar notificaciones</button>`}</div>`}
+                       ${pushAviso ? `<p class="form-alert">${esc(pushAviso)}</p>` : ''}
+                       ${!push.suscrito ? `<p class="muted small">${push.permiso === 'granted'
+                        ? 'Este navegador ya te dio permiso antes, así que no volverá a preguntar: al pulsar el botón se activan directamente.'
+                        : 'Al pulsar el botón, el navegador te preguntará si permites las notificaciones. Elige <strong>Permitir</strong>.'}</p>` : ''}
+                       <div class="form-actions push-acciones">${push.suscrito
+                        ? `${noRegistrado() ? '<p class="form-alert push-estado">Este navegador cree que los avisos están activos, pero el servidor no tiene registrado este dispositivo. Pulsa «Enviar prueba» para registrarlo de nuevo.</p>' : '<div class="push-estado"><span class="pill tone-live">Activadas en este dispositivo</span></div>'}<button class="btn btn-ghost btn-sm" type="button" data-action="push-prueba">Enviar prueba</button><button class="btn btn-ghost btn-sm" type="button" data-action="push-local" title="Muestra un aviso generado aquí mismo, sin pasar por el servidor">Probar solo aquí</button><button class="btn btn-ghost btn-sm" type="button" data-action="push-off">Desactivar</button>`
+                        : `<button class="btn btn-primary" type="button" data-action="push-on">${icon('bell')}Activar notificaciones</button>`}</div>
+                       ${push.suscrito && !entorno().movil ? '<p class="muted small">¿No ves los avisos en el PC? Revisa en Windows <em>Configuración → Sistema → Notificaciones</em> que tu navegador tenga permiso y que <em>No molestar</em> esté apagado.</p>' : ''}`}
+                ${push.soportado && app.pushKey ? listaDispositivos() : ''}
             </section>
         </div>
         <div class="settings-col">
@@ -206,13 +290,50 @@ accion({
         try {
             const r = await buscarAhora();
             if (r === 'al-dia') toast({ type: 'success', title: 'Ya tienes la última versión', msg: version });
+            else if (r === 'nueva') toast({ type: 'info', title: 'Versión nueva lista', msg: 'Pulsa «Actualizar» en la barra de abajo, o se aplicará sola al salir de la app.' });
             else if (r === 'descargando') toast({ type: 'info', title: 'Descargando la versión nueva', msg: 'En unos segundos aparecerá el botón «Actualizar».' });
             else if (r === 'sin-soporte') toast({ type: 'info', title: 'Este navegador no admite actualizaciones automáticas', msg: 'Recarga la página para obtener la última versión.' });
         } finally { el.classList.remove('is-loading'); el.disabled = false; }
     },
-    'push-on': async (el) => { el.classList.add('is-loading'); try { await activarPush(); push = await estadoPush(); render(); } catch (e) { toastError(e); el.classList.remove('is-loading'); } },
-    'push-off': async () => { try { await desactivarPush(); push = await estadoPush(); render(); toast({ type: 'info', title: 'Notificaciones desactivadas' }); } catch (e) { toastError(e); } },
-    'push-prueba': async (el) => { el.classList.add('is-loading'); try { await api.post('push/prueba'); toast({ type: 'success', title: 'Aviso enviado', msg: 'Debería aparecer en unos segundos.' }); } catch (e) { toastError(e); } finally { el.classList.remove('is-loading'); } },
+    'push-on': async (el) => {
+        el.classList.add('is-loading');
+        try { await activarPush(); pushAviso = ''; push = await estadoPush(); render(); cargarDispositivos(); }
+        catch (e) {
+            if (e.codigo) { pushAviso = e.message; push = await estadoPush(); render(); }
+            else { toastError(e); el.classList.remove('is-loading'); }
+        }
+    },
+    'push-revisar': async () => {
+        push = await estadoPush();
+        if (push.permiso === 'denied') toast({ type: 'info', title: 'Sigue bloqueado', msg: 'Después de cambiar el permiso, recarga la página (o cierra y abre la app).' });
+        else { pushAviso = ''; render(); }
+    },
+    'push-off': async () => { try { await desactivarPush(); push = await estadoPush(); render(); cargarDispositivos(); toast({ type: 'info', title: 'Notificaciones desactivadas en este dispositivo' }); } catch (e) { toastError(e); } },
+    'push-prueba': async (el) => {
+        el.classList.add('is-loading');
+        try {
+            await registrarEste(); // por si el servidor no tenía este dispositivo
+            const r = await api.post('push/prueba');
+            const todos = r.enviados === r.dispositivos;
+            toast({
+                type: todos ? 'success' : 'info',
+                title: `Aviso enviado a ${r.enviados} de ${r.dispositivos} dispositivo${r.dispositivos === 1 ? '' : 's'}`,
+                msg: todos ? 'Debería aparecer en unos segundos en cada uno.' : 'Mira abajo cuál falló.',
+            });
+        } catch (e) { toastError(e); }
+        finally { el.classList.remove('is-loading'); cargarDispositivos(); }
+    },
+    'push-local': async () => {
+        try {
+            await probarLocal();
+            toast({ type: 'info', title: 'Prueba local enviada', msg: 'Si no aparece ningún aviso del sistema, el bloqueo está en Windows (Notificaciones, No molestar) o en el permiso del navegador, no en el servidor.', duration: 9000 });
+        } catch (e) { toastError(e); }
+    },
+    'push-quitar': async (el) => {
+        try { await quitarDispositivo(Number(el.dataset.id)); toast({ type: 'info', title: 'Dispositivo quitado', msg: 'Ya no recibirá avisos hasta que los actives de nuevo en él.' }); }
+        catch (e) { toastError(e); }
+        cargarDispositivos();
+    },
 });
 
 document.addEventListener('click', (e) => { if (e.target.closest('[data-quitar-fila]')) e.target.closest('tr').remove(); });

@@ -89,18 +89,50 @@ return [
         ],
     ],
 
+    /* =================================================================
+       ASISTENTE CON IA — todos sus ajustes están aquí.
+       0 = sin límite. Para cambiarlos solo en un servidor, ponlos en
+       config.local.php, por ejemplo:  'ia' => ['mensajes_por_dia' => 50]
+       ================================================================= */
     'ia' => [
-        // Clave de la API de Anthropic. Vacía = asistente desactivado.
+        // Clave de la API de Anthropic (va en config.local.php). Vacía = asistente desactivado.
         'api_key' => '',
         'modelo' => 'claude-opus-5-5',
-        // low | medium | high — profundidad de razonamiento (y coste)
+        // low | medium | high — cuánto razona antes de responder (más alto = mejor y más caro)
         'esfuerzo' => 'medium',
-        'max_tokens' => 16000,
-        // Búsqueda y lectura de páginas web (investigar temas con fuentes). Cada búsqueda tiene coste.
+
+        // --- Respuestas ---
+        // Tokens máximos por respuesta (incluye el razonamiento). 1 token ≈ ¾ de palabra.
+        'max_tokens' => 32000,
+        // Pasos máximos por mensaje (consultas a tus datos, búsquedas…)
+        'pasos_por_mensaje' => 12,
+        // Mensajes máximos por conversación (después hay que empezar una nueva)
+        'mensajes_por_conversacion' => 400,
+
+        // --- Límites de uso por estudiante ---
+        'mensajes_por_hora' => 60,
+        'mensajes_por_dia' => 200,
+        // Tokens al día: entrada + salida (sin contar la lectura de caché, que cuesta ~10 %)
+        'tokens_por_dia' => 0,
+        // Búsquedas web al día; al llegar al límite responde sin buscar en internet
+        'busquedas_por_dia' => 50,
+        // Correos sin límites (ponlos en config.local.php para no publicarlos en git)
+        'sin_limites' => [],
+
+        // --- Límite de todo el servidor (todos los estudiantes juntos) ---
+        'tokens_por_dia_servidor' => 0,
+
+        // --- Investigación en internet ---
         'web' => true,
-        // Máximo de búsquedas y de páginas leídas por respuesta
-        'web_max_busquedas' => 5,
-        'web_max_paginas' => 5,
+        'web_max_busquedas' => 5,   // por respuesta
+        'web_max_paginas' => 5,     // páginas leídas por respuesta
+
+        // --- Adjuntos en el chat ---
+        'adjuntos_por_mensaje' => 5,
+        'adjunto_pdf_mb' => 30,     // la API admite hasta 32
+        'adjunto_imagen_mb' => 5,   // la API admite hasta 5
+        'adjunto_word_mb' => 20,
+        'adjunto_texto_mb' => 2,
     ],
 
     'push' => [

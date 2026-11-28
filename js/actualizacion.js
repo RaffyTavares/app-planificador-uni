@@ -1,53 +1,61 @@
 /*
- * Actualizaciones de la app (service worker).
- * - Hay versión nueva cuando cambia VERSION en sw.js.
- * - Se busca al abrir la app, al volver a ella, al recuperar conexión, cada 15 minutos
- *   y con el botón «Buscar actualizaciones» de Ajustes.
- * - Cuando la nueva está descargada, aparece la barra con el botón «Actualizar».
- *   Al pulsarlo, la versión nueva toma el control y la página se recarga una sola vez.
+ * Actualizaciones de la app (service worker). Mismo esquema que las guías
+ * (Guia-Estudio-Programacion) y gestion-rse:
+ * - Hay versión nueva cuando cambia VERSION en sw.js. Se busca al abrir la app, al
+ *   volver a ella, al recuperar conexión, cada 15 minutos y con «Buscar actualizaciones».
+ * - La versión nueva se instala y se ACTIVA SOLA (skipWaiting en sw.js). Cuando toma
+ *   el control:
+ *     · app en segundo plano → se recarga sola;
+ *     · app a la vista → barra «Hay una versión nueva» con «Actualizar»; si se ignora,
+ *       se recarga en cuanto la app pase a segundo plano.
  */
 import { $ } from './util.js';
 import { icon } from './iconos.js';
 
 const CADA = 15 * 60 * 1000;
+const GRACIA_MS = 10000; // un cambio en los primeros segundos no avisa: la página ya llegó con la versión nueva
 let reg = null;
-let recargar = false;
+let pendiente = false;
+let recargando = false;
 
 export async function iniciarActualizaciones() {
     if (!('serviceWorker' in navigator) || location.protocol === 'file:') return;
+    let habiaControlador = !!navigator.serviceWorker.controller;
     try {
         // updateViaCache: 'none' → el navegador nunca usa una copia vieja de sw.js
         reg = await navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' });
     } catch { return; /* la app funciona igual sin service worker */ }
 
-    // Solo se recarga si el estudiante pidió actualizar (no en la primera instalación)
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-        if (!recargar) return;
-        recargar = false;
-        location.reload();
+        if (!habiaControlador) { habiaControlador = true; return; } // primera instalación: nada que actualizar
+        if (performance.now() < GRACIA_MS) return;
+        if (document.visibilityState === 'hidden') recargar();
+        else { pendiente = true; mostrarBarra(); }
+    });
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden' && pendiente) recargar();
+        if (document.visibilityState === 'visible') buscar();
     });
 
-    // Una versión puede estar ya esperando o descargándose (el navegador la busca al abrir la app)
-    if (reg.waiting) avisar(reg.waiting);
-    if (reg.installing) vigilar(reg.installing);
+    // Una versión de antes de este cambio puede estar esperando el botón: se activa ya
+    if (reg.waiting) reg.waiting.postMessage({ tipo: 'actualizar' });
     reg.addEventListener('updatefound', () => vigilar(reg.installing));
 
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') buscar(); });
     window.addEventListener('online', buscar);
     setInterval(buscar, CADA);
     buscar();
 }
 
-function vigilar(w) {
-    if (!w) return;
-    const revisar = () => { if (w.state === 'installed') avisar(w); };
-    w.addEventListener('statechange', revisar);
-    revisar();
+function recargar() {
+    if (recargando) return;
+    recargando = true;
+    location.reload();
 }
 
-/** Muestra la barra solo si ya hay una versión en uso (en la primera instalación no hay nada que actualizar). */
-function avisar(w) {
-    if (w && navigator.serviceWorker.controller) mostrarBarra(w);
+/** Si una versión nueva se queda esperando (no debería: sw.js hace skipWaiting), se la activa. */
+function vigilar(w) {
+    if (!w) return;
+    w.addEventListener('statechange', () => { if (w.state === 'installed' && reg.waiting === w) w.postMessage({ tipo: 'actualizar' }); });
 }
 
 function buscar() {
@@ -66,7 +74,8 @@ export async function buscarAhora() {
             setTimeout(r, 15000);
         });
     }
-    if (reg.waiting) { avisar(reg.waiting); return 'nueva'; }
+    if (reg.waiting) { reg.waiting.postMessage({ tipo: 'actualizar' }); return 'nueva'; }
+    if (pendiente) return 'nueva';
     return reg.installing ? 'descargando' : 'al-dia';
 }
 
@@ -78,15 +87,15 @@ export async function versionActual() {
     } catch { return '—'; }
 }
 
-function mostrarBarra(worker) {
-    $('#actualizacion')?.remove();
+function mostrarBarra() {
+    if ($('#actualizacion')) return;
     const barra = document.createElement('div');
     barra.id = 'actualizacion';
     barra.className = 'update-bar';
     barra.setAttribute('role', 'status');
     barra.innerHTML = `
         <span class="update-ic">${icon('sparkles')}</span>
-        <div class="update-text"><strong>Hay una versión nueva</strong><small>Actualiza para usar las últimas mejoras.</small></div>
+        <div class="update-text"><strong>Hay una versión nueva</strong><small>Se aplicará sola al salir de la app, o ahora con «Actualizar».</small></div>
         <button class="btn btn-primary btn-sm" type="button" data-actualizar>Actualizar</button>
         <button class="icon-btn sm" type="button" data-despues aria-label="Más tarde">${icon('x')}</button>`;
     document.body.appendChild(barra);
@@ -95,12 +104,9 @@ function mostrarBarra(worker) {
     $('[data-actualizar]', barra).addEventListener('click', (e) => {
         e.currentTarget.classList.add('is-loading');
         e.currentTarget.disabled = true;
-        recargar = true;
-        worker.postMessage({ tipo: 'actualizar' });
-        // Por si el navegador no emite controllerchange
-        setTimeout(() => { if (recargar) location.reload(); }, 4000);
+        recargar();
     });
-    // «Más tarde»: se oculta; vuelve a aparecer la próxima vez que se abra la app
+    // «Más tarde»: se oculta; sigue pendiente y se recarga al pasar a segundo plano
     $('[data-despues]', barra).addEventListener('click', () => {
         barra.classList.remove('is-visible');
         setTimeout(() => barra.remove(), 250);

@@ -71,7 +71,31 @@ function db(): PDO
         $pdo = new PDO($dsn, $c['user'], $c['pass'], $opts);
         $pdo->exec("SET time_zone = '" . date('P') . "'");
     }
+    migrar_si_hace_falta($pdo, $c['driver']);
     return $pdo;
+}
+
+/**
+ * Aplica el esquema (tablas y columnas nuevas) la primera vez que se usa una versión
+ * distinta de db/esquema.sql o db/esquema_lib.php. Así, al subir una versión nueva
+ * no hace falta volver a ejecutar el instalador. Nunca borra ni modifica datos.
+ */
+function migrar_si_hace_falta(PDO $pdo, string $driver): void
+{
+    $lib = RAIZ . '/db/esquema_lib.php';
+    $sql = RAIZ . '/db/esquema.sql';
+    if (!is_file($lib) || !is_file($sql)) return;
+    $huella = md5_file($sql) . md5_file($lib);
+    $marca = RAIZ . '/storage/esquema.version';
+    if (is_file($marca) && trim((string) file_get_contents($marca)) === $huella) return;
+    try {
+        require_once $lib;
+        aplicar_esquema($pdo, $driver);
+        @file_put_contents($marca, $huella);
+    } catch (Throwable $e) {
+        // No se interrumpe la app: se reintenta en la próxima petición
+        error_log('[EduGestor] migración: ' . $e->getMessage());
+    }
 }
 
 function q(string $sql, array $params = []): PDOStatement

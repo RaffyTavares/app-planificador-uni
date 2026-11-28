@@ -3991,6 +3991,69 @@ body.is-auth .bottom-nav,
     justify-content: flex-start;
 }
 
+/* Notificaciones (Ajustes): estado en su propia línea y botones que bajan de fila */
+.push-acciones {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+}
+
+.push-estado {
+    flex: 1 0 100%;
+    min-width: 0;
+}
+
+.push-estado .pill {
+    max-width: 100%;
+    white-space: normal;
+    height: auto;
+    min-height: 24px;
+    padding-block: 4px;
+}
+
+.push-acciones .btn {
+    flex: 0 1 auto;
+    min-width: 0;
+}
+
+.pill.pill-texto {
+    height: auto;
+    min-height: 24px;
+    padding-block: 4px;
+    white-space: normal;
+    text-transform: none;
+    letter-spacing: 0;
+    line-height: 1.35;
+    max-width: 100%;
+}
+
+.push-dispositivos {
+    list-style: none;
+    display: grid;
+    gap: var(--s-2);
+    margin-top: var(--s-2);
+}
+
+.push-dispositivos li {
+    display: flex;
+    gap: var(--s-2);
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    min-width: 0;
+}
+
+.push-disp-info {
+    display: grid;
+    gap: 4px;
+    min-width: 0;
+    flex: 1 1 200px;
+    overflow-wrap: anywhere;
+}
+
+.push-disp-info .pill.pill-texto {
+    justify-self: start;
+}
+
 .form-alert.is-danger {
     background: var(--danger-soft);
     color: var(--danger);
@@ -7782,3 +7845,53 @@ body:has(dialog[open]) {
 .sources a strong { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sources a small { color: var(--ink-faint); font-size: var(--t-xs); }
 .sources a:hover strong { color: var(--accent); text-decoration: underline; }
+
+/* ---------- Asistente: adjuntar desde el dispositivo ---------- */
+.pick-device {
+    display: flex;
+    align-items: center;
+    gap: var(--s-3);
+    width: 100%;
+    padding: var(--s-4);
+    border-radius: var(--r-md);
+    border: 1px dashed var(--accent-line);
+    background: var(--accent-soft);
+    color: var(--ink);
+    text-align: left;
+    cursor: pointer;
+    transition: border-color var(--dur-fast) ease-out, transform var(--dur-fast) ease-out;
+}
+.pick-device:hover { border-style: solid; }
+.pick-device:active { transform: scale(.99); }
+.pick-device > span:nth-child(2) { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+.pick-device small { color: var(--ink-dim); font-size: var(--t-xs); }
+.pick-device > .ic { width: 18px; height: 18px; color: var(--accent); flex-shrink: 0; }
+.pick-device-ic { display: grid; place-items: center; width: 40px; height: 40px; flex-shrink: 0; border-radius: 12px; background: var(--bg-elev); color: var(--accent); }
+.pick-device-ic .ic { width: 20px; height: 20px; }
+.pick-sep { display: flex; align-items: center; gap: var(--s-3); margin: var(--s-2) 0; font-size: var(--t-xs); color: var(--ink-faint); text-transform: uppercase; letter-spacing: .08em; }
+.pick-sep::before, .pick-sep::after { content: ""; flex: 1; height: 1px; background: var(--line-soft); }
+
+.att-chip.is-uploading { position: relative; overflow: hidden; color: var(--ink-dim); }
+.att-chip.is-uploading::after { content: ""; position: absolute; left: 0; bottom: 0; height: 2px; width: var(--pct, 0%); background: var(--accent); transition: width .2s ease-out; }
+.att-chip.is-uploading small { font-family: var(--f-mono); font-size: .68rem; color: var(--accent); }
+
+.chat-main.is-dropping { outline: 2px dashed var(--accent); outline-offset: -6px; }
+.chat-main.is-dropping::after {
+    content: "Suelta los archivos para adjuntarlos";
+    position: absolute;
+    inset: 6px;
+    display: grid;
+    place-items: center;
+    border-radius: var(--r-lg);
+    background: color-mix(in srgb, var(--bg-elev) 88%, transparent);
+    color: var(--accent);
+    font-weight: 600;
+    pointer-events: none;
+    z-index: 5;
+}
+.chat-main { position: relative; }
+.pick-device ~ .field-hint { display: flex; align-items: flex-start; gap: 6px; }
+.pick-device ~ .field-hint .ic { width: 14px; height: 14px; flex-shrink: 0; margin-top: 2px; }
+
+.chat-uso { font-variant-numeric: tabular-nums; }
+.chat-uso.is-low { color: var(--warn, #e0a54a); font-weight: 600; }

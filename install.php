@@ -200,7 +200,10 @@ if ($bloqueado && !$hecho) http_response_code(403);
 
 $dominio = $_SERVER['HTTP_HOST'] ?? 'tu-dominio';
 $php = PHP_BINARY && str_contains(PHP_BINARY, 'php') && !str_contains(PHP_BINARY, 'fpm') && !str_contains(PHP_BINARY, 'lsphp') ? PHP_BINARY : '/usr/bin/php';
-$cron = $php . ' ' . (realpath(RAIZ . '/cron/recordatorios.php') ?: RAIZ . '/cron/recordatorios.php');
+$cronRuta = realpath(RAIZ . '/cron/recordatorios.php') ?: RAIZ . '/cron/recordatorios.php';
+$cron = $php . ' ' . $cronRuta;
+// hPanel (tipo «PHP») antepone «/usr/bin/php /home/uXXXX/»: ahí solo va la ruta relativa al home.
+$cronHpanel = preg_match('#^/home/[^/]+/(.+)$#', $cronRuta, $m) ? $m[1] : $cronRuta;
 $datosLocales = is_file(DATOS);
 ?>
 <!DOCTYPE html>
@@ -263,7 +266,7 @@ $datosLocales = is_file(DATOS);
         <h2>Últimos pasos</h2>
         <ol>
             <li><strong>Borra <code>install.php</code></strong> desde el administrador de archivos. Ya está bloqueado, pero es mejor no dejarlo en el servidor.</li>
-            <li><strong>Recordatorios automáticos:</strong> en hPanel → Avanzado → <em>Cron Jobs</em>, crea uno que se ejecute <strong>cada minuto</strong> (o cada 5 minutos) con este comando:<br><code><?= $h($cron) ?></code></li>
+            <li><strong>Recordatorios automáticos:</strong> en hPanel → Avanzado → <em>Cron Jobs</em>, crea uno que se ejecute <strong>cada minuto</strong> (o cada 5 minutos).<br>Si eliges el tipo <strong>PHP</strong>, escribe solo esta ruta (hPanel ya añade <code>/usr/bin/php /home/…/</code> delante):<br><code><?= $h($cronHpanel) ?></code><br>Si eliges <strong>Personalizado</strong>, usa el comando completo:<br><code><?= $h($cron) ?></code></li>
             <li>Abre la app, inicia sesión y activa las notificaciones en <em>Ajustes</em>.</li>
         </ol>
         <a class="cta" href="./">Abrir EduGestor Pro →</a>

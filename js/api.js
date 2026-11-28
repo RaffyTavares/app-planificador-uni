@@ -82,13 +82,13 @@ export const api = {
  * Sube un archivo con progreso (XMLHttpRequest permite medir la subida).
  * onProgreso recibe un valor entre 0 y 1. Devuelve una promesa y un abort().
  */
-export function subir(campos, archivo, onProgreso = () => {}) {
+export function subir(campos, archivo, onProgreso = () => {}, ruta = 'archivos') {
     const xhr = new XMLHttpRequest();
     const promesa = new Promise((resolve, reject) => {
         const fd = new FormData();
         Object.entries(campos).forEach(([k, v]) => { if (v != null && v !== '') fd.append(k, v); });
         fd.append('archivo', archivo);
-        xhr.open('POST', url('archivos'));
+        xhr.open('POST', url(ruta));
         xhr.withCredentials = true;
         xhr.setRequestHeader('X-CSRF-Token', csrf);
         xhr.setRequestHeader('Accept', 'application/json');

@@ -1,6 +1,7 @@
 /*
  * Vista: Asistente — chat estilo Claude con tus datos académicos.
- * Conversaciones guardadas, respuesta en streaming, adjuntos PDF/imagen y
+ * Conversaciones guardadas, respuesta en streaming, adjuntos (de las materias o
+ * subidos desde el dispositivo: PDF, imágenes, Word, texto y código) y
  * propuestas (tareas, tarjetas, notas) que se crean solo al confirmarlas.
  */
 import { $, $$, esc, plural, fmtRelativo, fmtDate, fmtBytes } from '../util.js';
@@ -8,7 +9,7 @@ import { icon, iconoArchivo } from '../iconos.js';
 import { db, app, ui, mc, materiaName, reemplazar } from '../estado.js';
 import { pageHead, emptyState, render, toast, toastError, openForm, confirmDialog, field } from '../ui.js';
 import { accion, idDe } from '../acciones.js';
-import { api, chatStream } from '../api.js';
+import { api, chatStream, subir } from '../api.js';
 import { markdown } from '../markdown.js';
 
 /** Estado del chat (en memoria). */
@@ -19,8 +20,10 @@ const chat = {
     cargando: false,
     enviando: null,       // { texto, herramientas, propuestas, aviso, error, controlador }
     borrador: '',
-    adjuntos: [],         // ids de archivos
+    adjuntos: [],         // { tipo: 'archivo' | 'subida', id, nombre, mime }
+    subiendo: [],         // { clave, nombre, pct } archivos que se están subiendo
     modo: 'general',      // modo de trabajo elegido
+    uso: null,            // uso de hoy y límites (config.php → ia)
 };
 
 /** Modos de trabajo: [clave, icono, nombre, texto de ayuda, placeholder]. */
@@ -32,6 +35,14 @@ const MODOS = [
     ['examen', 'target', 'Examen', 'Te hace preguntas de práctica una a una, te corrige y te dice qué reforzar.', '¿De qué es tu examen?'],
 ];
 const modoDe = (k) => MODOS.find(m => m[0] === k) || MODOS[0];
+
+/** «Hoy: 12 de 200 mensajes» (solo si hay límite diario). */
+function usoHTML() {
+    const u = chat.uso;
+    if (!u || u.exento || !u.mensajesDia) return '';
+    const quedan = Math.max(0, u.mensajesDia - u.mensajesHoy);
+    return `<span class="chat-uso ${quedan <= Math.max(3, u.mensajesDia * 0.1) ? 'is-low' : ''}">Hoy: ${u.mensajesHoy} de ${u.mensajesDia} mensajes</span> · `;
+}
 
 // [icono, texto, modo]
 const SUGERENCIAS = [
@@ -63,7 +74,9 @@ export default {
    ===================================================================== */
 async function cargarLista() {
     try {
-        chat.lista = (await api.get('chat')).conversaciones;
+        const r = await api.get('chat');
+        chat.lista = r.conversaciones;
+        chat.uso = r.uso || null;
     } catch (e) { toastError(e); chat.lista = []; }
     render();
 }
@@ -141,11 +154,7 @@ function renderChat() {
             </div>
 
             <form class="chat-composer" id="chatForm" autocomplete="off">
-                ${chat.adjuntos.length ? `<div class="chat-attachments">${chat.adjuntos.map(id => {
-                    const a = db.archivos.find(x => x.id === id);
-                    return a ? `<span class="att-chip">${icon(iconoArchivo(a.nombre, a.mime))}<span>${esc(a.nombre)}</span>
-                        <button type="button" class="icon-btn sm" data-action="chat-quitar-adjunto" data-id="${id}" aria-label="Quitar ${esc(a.nombre)}">${icon('x')}</button></span>` : '';
-                }).join('')}</div>` : ''}
+                <div class="chat-attachments" id="chatAdjuntos" ${chat.adjuntos.length || chat.subiendo.length ? '' : 'hidden'}>${chipsAdjuntos()}</div>
                 <div class="chat-modes" role="radiogroup" aria-label="Modo del asistente">
                     ${MODOS.map(([k, ic, nombre, ayuda]) => `<button type="button" class="chat-mode ${chat.modo === k ? 'is-active' : ''}" role="radio" aria-checked="${chat.modo === k}" data-action="chat-modo" data-modo="${k}" title="${esc(ayuda)}">${icon(ic)}<span>${nombre}</span></button>`).join('')}
                 </div>
@@ -158,7 +167,7 @@ function renderChat() {
                         ? `<button class="icon-btn send-btn is-stop" type="button" data-action="chat-detener" aria-label="Detener respuesta" title="Detener">${icon('pause')}</button>`
                         : `<button class="icon-btn send-btn" type="submit" aria-label="Enviar" title="Enviar (Enter)">${icon('send')}</button>`}
                 </div>
-                <p class="chat-note">Enter para enviar · Shift + Enter para salto de línea · El asistente puede equivocarse: revisa fechas y cálculos importantes.</p>
+                <p class="chat-note">${usoHTML()}Enter para enviar · Shift + Enter para salto de línea · El asistente puede equivocarse: revisa fechas y cálculos importantes.</p>
             </form>
         </section>
     </div>`;
@@ -169,7 +178,7 @@ function bienvenida() {
     return `<div class="chat-welcome">
         <span class="chat-avatar lg">${icon('sparkles')}</span>
         <h2 class="display">Hola${nombre ? `, ${esc(nombre)}` : ''}. <em>¿En qué te ayudo?</em></h2>
-        <p>Conozco tus materias, horario, tareas, calificaciones y notas. Puedo explicarte como un profesor, investigar en internet con fuentes, ayudarte con tus trabajos, prepararte para exámenes y leer los PDF que adjuntes. Elige un modo abajo o escríbeme directamente.</p>
+        <p>Conozco tus materias, horario, tareas, calificaciones y notas. Puedo explicarte como un profesor, investigar en internet con fuentes, ayudarte con tus trabajos, prepararte para exámenes y leer los documentos que adjuntes (PDF, Word, imágenes o código). Elige un modo abajo o escríbeme directamente.</p>
         <div class="chat-suggestions">${SUGERENCIAS.map(([ic, t, modo]) => `<button type="button" class="suggestion" data-action="chat-sugerencia" data-texto="${esc(t)}" data-modo="${modo}">${icon(ic)}<span>${esc(t)}</span></button>`).join('')}</div>
     </div>`;
 }
@@ -291,12 +300,14 @@ async function enviar(texto) {
         } catch (e) { toastError(e); return; }
     }
     const conv = chat.activa;
-    const adjuntos = chat.adjuntos.map(id => db.archivos.find(a => a.id === id)).filter(Boolean);
+    if (chat.subiendo.length) { toast({ type: 'info', title: 'Espera a que terminen de subirse los archivos' }); return; }
+    const adjuntos = [...chat.adjuntos];
     const modo = chat.modo;
-    chat.mensajes.push({ rol: 'usuario', texto, modo, adjuntos: adjuntos.map(a => ({ archivoId: a.id, nombre: a.nombre, mime: a.mime })) });
+    chat.mensajes.push({ rol: 'usuario', texto, modo, adjuntos: adjuntos.map(a => ({ nombre: a.nombre, mime: a.mime })) });
     const controlador = new AbortController();
     chat.enviando = { texto: '', herramientas: [], propuestas: [], fuentes: [], aviso: null, error: null, controlador };
-    const ids = [...chat.adjuntos];
+    const ids = adjuntos.filter(a => a.tipo === 'archivo').map(a => a.id);
+    const subidas = adjuntos.filter(a => a.tipo === 'subida').map(a => a.id);
     chat.borrador = '';
     chat.adjuntos = [];
     render();
@@ -304,7 +315,7 @@ async function enviar(texto) {
 
     let fallo = null;
     try {
-        await chatStream(conv, { texto, archivos: ids, modo }, (ev, d) => {
+        await chatStream(conv, { texto, archivos: ids, subidas, modo }, (ev, d) => {
             const e = chat.enviando;
             if (!e) return;
             if (ev === 'texto') e.texto += d.delta;
@@ -314,6 +325,7 @@ async function enviar(texto) {
             else if (ev === 'aviso') e.aviso = d.mensaje;
             else if (ev === 'error') e.error = d.mensaje;
             else if (ev === 'fin') {
+                if (d.uso) chat.uso = d.uso;
                 const c = chat.lista?.find(x => x.id === conv);
                 if (c && d.titulo) c.titulo = d.titulo;
             }
@@ -329,7 +341,7 @@ async function enviar(texto) {
         // El mensaje no llegó al servidor (p. ej. sin conexión): se devuelve al cuadro de texto
         chat.mensajes.pop();
         chat.borrador = texto;
-        chat.adjuntos = ids;
+        chat.adjuntos = adjuntos;
         toastError(fallo, 'No se pudo enviar');
     } else if (fin?.error && !fin.texto) {
         toast({ type: 'error', title: 'El asistente no pudo responder', msg: fin.error });
@@ -348,34 +360,91 @@ async function enviar(texto) {
 /* =====================================================================
    ADJUNTOS
    ===================================================================== */
-const legible = (a) => a.mime === 'application/pdf' || /^image\/(png|jpeg|gif|webp)$/.test(a.mime);
+// Lo que el asistente puede leer: PDF, imágenes, Word (.docx) y archivos de texto o código
+const EXT_LEGIBLES = /\.(docx|txt|md|csv|tsv|json|xml|html?|css|jsx?|tsx?|py|java|c|h|cpp|hpp|cs|php|sql|rb|go|rs|kt|swift|m|r|sh|bat|ps1|ya?ml|ini|tex|ipynb|log)$/i;
+const legible = (a) => a.mime === 'application/pdf' || /^image\/(png|jpeg|gif|webp)$/.test(a.mime)
+    || /^text\//.test(a.mime) || EXT_LEGIBLES.test(a.nombre || '');
+
+const ACEPTA = '.pdf,.png,.jpg,.jpeg,.gif,.webp,.docx,.txt,.md,.csv,.tsv,.json,.xml,.html,.css,.js,.ts,.jsx,.tsx,.py,.java,.c,.h,.cpp,.hpp,.cs,.php,.sql,.rb,.go,.rs,.kt,.swift,.r,.sh,.yml,.yaml,.tex,.ipynb,.log,image/*,application/pdf,text/*';
+const maxAdjuntos = () => chat.uso?.adjuntosPorMensaje || 5;
+
+function chipsAdjuntos() {
+    return chat.adjuntos.map(a => `<span class="att-chip">${icon(iconoArchivo(a.nombre, a.mime))}<span>${esc(a.nombre)}</span>
+            <button type="button" class="icon-btn sm" data-action="chat-quitar-adjunto" data-tipo="${a.tipo}" data-id="${a.id}" aria-label="Quitar ${esc(a.nombre)}">${icon('x')}</button></span>`).join('')
+        + chat.subiendo.map(s => `<span class="att-chip is-uploading" style="--pct:${Math.round(s.pct * 100)}%">${icon('upload')}<span>${esc(s.nombre)}</span><small>${Math.round(s.pct * 100)}%</small></span>`).join('');
+}
+
+/** Actualiza solo los chips (sin volver a pintar todo el chat mientras se escribe). */
+function pintarAdjuntos() {
+    const cont = $('#chatAdjuntos');
+    if (!cont) return;
+    cont.innerHTML = chipsAdjuntos();
+    cont.hidden = !chat.adjuntos.length && !chat.subiendo.length;
+}
+
+/** Sube archivos del dispositivo al chat (no se guardan en ninguna materia). */
+async function subirAdjuntos(archivos) {
+    archivos = [...(archivos || [])];
+    if (!archivos.length) return;
+    const libres = maxAdjuntos() - chat.adjuntos.length - chat.subiendo.length;
+    if (libres <= 0) { toast({ type: 'info', title: `Máximo ${maxAdjuntos()} archivos por mensaje` }); return; }
+    if (archivos.length > libres) toast({ type: 'info', title: `Solo se adjuntarán ${libres} archivo${libres === 1 ? '' : 's'}`, msg: `El máximo es ${maxAdjuntos()} por mensaje.` });
+    await Promise.all(archivos.slice(0, libres).map(async (f, n) => {
+        const nombre = f.name && f.name !== 'image.png' ? f.name : `captura-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-')}${n ? '-' + n : ''}.png`;
+        const item = { clave: Math.random(), nombre, pct: 0 };
+        chat.subiendo.push(item);
+        pintarAdjuntos();
+        try {
+            const archivo = f.name ? f : new File([f], nombre, { type: f.type });
+            const r = await subir({}, archivo, (p) => { item.pct = p; pintarAdjuntos(); }, 'chat/adjuntos').promesa;
+            chat.adjuntos.push({ tipo: 'subida', id: r.subida.id, nombre: r.subida.nombre, mime: r.subida.mime });
+        } catch (e) {
+            toastError(e, `No se pudo adjuntar «${nombre}»`);
+        } finally {
+            chat.subiendo = chat.subiendo.filter(x => x !== item);
+            pintarAdjuntos();
+        }
+    }));
+}
+
+function elegirDelDispositivo() {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.multiple = true;
+    input.accept = ACEPTA;
+    input.addEventListener('change', () => subirAdjuntos(input.files));
+    input.click();
+}
 
 function elegirAdjuntos() {
     const archivos = db.archivos.filter(legible);
-    if (!archivos.length) {
-        openForm({
-            eyebrow: 'Adjuntar', title: 'No tienes PDF ni imágenes',
-            desc: 'Sube tus guías, libros o presentaciones en PDF desde la pestaña Archivos de cada materia y luego adjúntalas aquí.',
-            body: '', submit: 'Ir a materias', onSubmit: () => { location.hash = '#/materias'; },
-        });
-        return;
-    }
     const porMateria = db.materias.map(m => ({ m, lista: archivos.filter(a => a.materiaId === m.id) })).filter(x => x.lista.length);
+    const marcado = (a) => chat.adjuntos.some(x => x.tipo === 'archivo' && x.id === a.id);
     openForm({
         eyebrow: 'Adjuntar al chat',
-        title: 'Elige PDF o imágenes',
-        desc: 'El asistente podrá leerlos para responder. Se envían a Anthropic (el proveedor de la IA) para analizarlos. Máximo 5 por mensaje.',
-        submit: 'Adjuntar',
-        body: porMateria.map(({ m, lista }) => `<fieldset class="field pick-group" data-sin-validar>
-            <legend class="field-label"><span class="mat-tag" style="${mc(m.id)}"><i class="dot"></i><span>${esc(m.nombre)}</span></span></legend>
-            ${lista.map(a => `<label class="pick-file"><input type="checkbox" name="a${a.id}" value="${a.id}" ${chat.adjuntos.includes(a.id) ? 'checked' : ''}>
-                ${icon(iconoArchivo(a.nombre, a.mime))}<span>${esc(a.nombre)}</span><small>${fmtBytes(a.tamano)}</small></label>`).join('')}
-        </fieldset>`).join(''),
+        title: 'Agrega documentos',
+        desc: `El asistente podrá leerlos para responder. Se envían a Anthropic (el proveedor de la IA) para analizarlos. Máximo ${maxAdjuntos()} por mensaje.`,
+        submit: porMateria.length ? 'Adjuntar seleccionados' : '',
+        cancel: porMateria.length ? 'Cancelar' : 'Cerrar',
+        wide: porMateria.length > 0,
+        body: `
+            <button type="button" class="pick-device" data-action="chat-subir-dispositivo">
+                <span class="pick-device-ic">${icon('upload')}</span>
+                <span><strong>Subir desde tu dispositivo</strong><small>PDF, imágenes, Word (.docx), texto o código · no se guardan en tus materias</small></span>
+                ${icon('arrow')}
+            </button>
+            ${porMateria.length ? `<p class="pick-sep"><span>o elige de tus materias</span></p>` + porMateria.map(({ m, lista }) => `<fieldset class="field pick-group" data-sin-validar>
+                <legend class="field-label"><span class="mat-tag" style="${mc(m.id)}"><i class="dot"></i><span>${esc(m.nombre)}</span></span></legend>
+                ${lista.map(a => `<label class="pick-file"><input type="checkbox" name="a${a.id}" value="${a.id}" ${marcado(a) ? 'checked' : ''}>
+                    ${icon(iconoArchivo(a.nombre, a.mime))}<span>${esc(a.nombre)}</span><small>${fmtBytes(a.tamano)}</small></label>`).join('')}
+            </fieldset>`).join('') : ''}
+            <p class="field-hint">${icon('info')}También puedes arrastrar archivos al chat o pegar una captura en el cuadro de texto.</p>`,
         onSubmit(d, form) {
-            const ids = $$('input[type="checkbox"]:checked', form).map(i => Number(i.value));
-            if (ids.length > 5) throw new Error('Puedes adjuntar como máximo 5 archivos por mensaje.');
-            chat.adjuntos = ids;
-            render();
+            const elegidos = $$('input[type="checkbox"]:checked', form).map(i => db.archivos.find(a => a.id === Number(i.value))).filter(Boolean);
+            const subidas = chat.adjuntos.filter(x => x.tipo === 'subida');
+            if (elegidos.length + subidas.length + chat.subiendo.length > maxAdjuntos()) throw new Error(`Puedes adjuntar como máximo ${maxAdjuntos()} archivos por mensaje.`);
+            chat.adjuntos = [...subidas, ...elegidos.map(a => ({ tipo: 'archivo', id: a.id, nombre: a.nombre, mime: a.mime }))];
+            pintarAdjuntos();
             $('#chatInput')?.focus();
         },
     });
@@ -406,6 +475,28 @@ function montar(vista) {
         e.preventDefault();
         enviar($('#chatInput')?.value);
     });
+    // Pegar una captura o un archivo en el cuadro de texto
+    vista.addEventListener('paste', (e) => {
+        if (e.target.id !== 'chatInput') return;
+        const files = [...(e.clipboardData?.files || [])];
+        if (!files.length) return;
+        e.preventDefault();
+        subirAdjuntos(files);
+    });
+    // Arrastrar y soltar archivos sobre el chat
+    let profundidad = 0;
+    const panel = () => $('.chat-main', vista) || vista;
+    const conArchivos = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+    vista.addEventListener('dragenter', (e) => { if (!conArchivos(e)) return; e.preventDefault(); profundidad++; panel().classList.add('is-dropping'); });
+    vista.addEventListener('dragover', (e) => { if (conArchivos(e)) e.preventDefault(); });
+    vista.addEventListener('dragleave', (e) => { if (!conArchivos(e)) return; if (--profundidad <= 0) { profundidad = 0; panel().classList.remove('is-dropping'); } });
+    vista.addEventListener('drop', (e) => {
+        if (!conArchivos(e)) return;
+        e.preventDefault();
+        profundidad = 0;
+        panel().classList.remove('is-dropping');
+        subirAdjuntos(e.dataTransfer.files);
+    });
 }
 
 accion({
@@ -420,7 +511,12 @@ accion({
     },
     'chat-detener': () => chat.enviando?.controlador.abort(),
     'chat-adjuntar': elegirAdjuntos,
-    'chat-quitar-adjunto': (el) => { chat.adjuntos = chat.adjuntos.filter(id => id !== idDe(el)); render(); },
+    'chat-quitar-adjunto': (el) => { chat.adjuntos = chat.adjuntos.filter(x => !(x.tipo === el.dataset.tipo && x.id === idDe(el))); pintarAdjuntos(); },
+    'chat-subir-dispositivo': () => {
+        const dlg = $('#formDialog');
+        if (dlg?.open) dlg.close();
+        elegirDelDispositivo();
+    },
     'chat-renombrar': () => {
         const c = chat.lista.find(x => x.id === chat.activa);
         openForm({

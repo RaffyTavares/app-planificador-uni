@@ -13,6 +13,7 @@ import { RUTAS, RUTAS_MOVIL, rutaActual } from './rutas.js';
 import { mostrarAcceso, ofrecerMigracion } from './acceso.js';
 import { abrirPaleta, prepararPaleta, setAccionesPaleta } from './paleta.js';
 import { tick as tickPomodoro, setTituloBase } from './pomodoro.js';
+import { sincronizarPush, marcarVistas } from './push.js';
 import {
     eliminar, eliminarMateria, alternarTarea, alternarSubtarea, confirmarPendientes, exportarRespaldo, importarArchivo, cargarDemo,
 } from './datos.js';
@@ -388,6 +389,7 @@ function eventos() {
         if (document.hidden || !app.cargado) return;
         renderVivo();
         recordatorios();
+        marcarVistas();
         // Al volver a la pestaña, trae cambios hechos desde otro dispositivo
         try { cargarEstado(await api.get('estado')); render(); } catch { /* sin conexión */ }
     });
@@ -434,7 +436,7 @@ function recordatorios() {
     const hoy = toISO(new Date());
     classesOnDay(new Date().getDay()).forEach(c => {
         const falta = toMin(c.hora) - nowMin();
-        const k = `${c.id}-${hoy}`;
+        const k = `${c.id}-${hoy}-${c.hora}`; // con la hora: si cambias el horario, vuelve a avisar
         if (falta > 0 && falta <= 15 && !avisados.has(k)) {
             avisados.add(k);
             toast({ type: 'reminder', title: 'Tu clase empieza pronto', msg: `${materiaName(c.materiaId)} en ${falta} min${c.aula ? ` · ${c.aula}` : ''}`, duration: 10000 });
@@ -458,6 +460,8 @@ async function entrar(respuesta, esNuevo = false) {
     render({ enter: true });
     VISTAS[ui.route]?.alEntrar?.();
     recordatorios();
+    sincronizarPush();
+    marcarVistas();
     if (esNuevo) toast({ type: 'success', title: `¡Bienvenido, ${db.usuario.nombre.split(' ')[0]}!`, msg: `Empieza por agregar tus materias o carga un ${P().uno} de ejemplo.` });
     ofrecerMigracion((estado) => { cargarEstado(estado); render({ enter: true }); });
 }

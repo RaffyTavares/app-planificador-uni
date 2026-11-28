@@ -157,11 +157,21 @@ Nunca incluye `config.local.php`. El zip con datos contiene los hashes de las co
 
 ### 4. Recordatorios (cron)
 
-hPanel → Avanzado → **Cron Jobs** → comando personalizado, **cada minuto** (o cada 5 minutos si tu plan no lo permite). Usa el comando exacto que muestra el instalador al terminar, por ejemplo:
+hPanel → Avanzado → **Cron Jobs**, **cada minuto** (o cada 5 minutos si tu plan no lo permite). Lo que escribes depende del tipo que elijas:
 
-```
-/usr/bin/php /home/u123456789/domains/edugestor.nesuxtech.com/public_html/cron/recordatorios.php
-```
+- Tipo **PHP**: hPanel ya pone `/usr/bin/php /home/u123456789/` delante, así que escribe **solo la ruta relativa**:
+
+  ```
+  domains/nesuxtech.com/public_html/edugestor/cron/recordatorios.php
+  ```
+
+- Tipo **Personalizado**: escribe el comando completo:
+
+  ```
+  /usr/bin/php /home/u123456789/domains/nesuxtech.com/public_html/edugestor/cron/recordatorios.php
+  ```
+
+Si pones el comando completo con el tipo PHP, la salida será `Could not open input file: /home/u…//usr/bin/php`.
 
 ### 5. Después de publicar
 
@@ -433,11 +443,17 @@ La app avisa:
 - 3 días y 1 día antes de cada examen;
 - cuando tienes 5 o más tarjetas para repasar (desde las 8 a. m.).
 
-**Cómo funciona:**
-1. En **Ajustes → Notificaciones** el navegador se suscribe con la clave pública VAPID y la suscripción se guarda en `push_suscripciones`.
-2. `cron/recordatorios.php` revisa qué toca avisar, crea la notificación (una sola vez gracias a una clave única) y envía un aviso push **sin contenido**, firmado con VAPID (ES256).
-3. Al recibirlo, el service worker pide `GET notificaciones` con la sesión del usuario y muestra el texto. Así no hace falta cifrar el contenido ni instalar librerías.
-4. Las suscripciones caducadas (404/410) se eliminan solas.
+**Cómo funciona** (mismo esquema que el chat de gestion-rse):
+1. En **Ajustes → Notificaciones** el navegador se suscribe con la clave pública VAPID y la suscripción se guarda en `push_suscripciones`, con el nombre del dispositivo. Al abrir la app, cada dispositivo vuelve a registrarse solo (cubre claves VAPID nuevas, cambio de cuenta o una suscripción perdida).
+2. `cron/recordatorios.php` revisa qué toca avisar y crea la notificación una sola vez gracias a una clave única. La de una clase incluye su hora, así que si cambias el horario vuelve a avisar.
+3. Manda un aviso push **vacío**, firmado con VAPID (ES256), a **todos los dispositivos del usuario en paralelo** (`curl_multi`). Al ir vacío, no hay cifrado que el navegador pueda rechazar sin avisar.
+4. El service worker pide `GET notificaciones/dispositivo?h=<SHA-256 de su endpoint>`. Así se identifica con su propia suscripción y **no depende de la sesión**, que en hosting compartido puede caducar antes de tiempo. Cada dispositivo lleva su propio puntero (`ultimo_id`), así que el móvil no le quita los avisos al PC.
+5. Muestra una notificación por aviso (en el PC se queda en pantalla hasta cerrarla) y pone el **número sobre el ícono** de la app (`setAppBadge`). El número se borra al abrir la app.
+6. Las suscripciones caducadas (404/410) se eliminan solas. En Ajustes se ve cada dispositivo con el resultado de su último envío.
+
+Para ver qué revisa el cron de cada usuario: `php cron/recordatorios.php --diagnostico`.
+
+**Actualizaciones de la app:** la versión nueva del service worker se activa sola (`skipWaiting`), como en las guías y gestion-rse. Si la app está en segundo plano se recarga sola; si está a la vista, aparece «Hay una versión nueva».
 
 **Programar el cron en Windows** (una vez, en una consola como administrador):
 
@@ -467,6 +483,28 @@ Usa el **SDK oficial de Anthropic para PHP** (`anthropic-ai/sdk`) con el modelo 
 | Investigar | Busca en internet varias fuentes y entrega un informe con referencias APA 7 |
 | Trabajos | Consigna, esquema, borradores, revisión de redacción y citas |
 | Examen | Preguntas de práctica una a una, corrección, puntuación y temas a reforzar |
+
+**Ajustes y límites:** todo se controla en `config.php → 'ia'` (o solo en un servidor con `config.local.php`); `0` = sin límite.
+
+| Clave | Por defecto | Qué controla |
+|---|---|---|
+| `modelo`, `esfuerzo` | `claude-opus-5-5`, `medium` | Modelo y cuánto razona |
+| `max_tokens` | 32000 | Tokens máximos por respuesta |
+| `pasos_por_mensaje` | 12 | Consultas/búsquedas encadenadas por mensaje |
+| `mensajes_por_conversacion` | 400 | Mensajes antes de pedir una conversación nueva |
+| `mensajes_por_hora` / `mensajes_por_dia` | 60 / 200 | Mensajes por estudiante |
+| `tokens_por_dia` | 0 | Tokens por estudiante al día (entrada + salida + escritura de caché) |
+| `busquedas_por_dia` | 50 | Búsquedas web por estudiante al día (al llegar, responde sin web) |
+| `tokens_por_dia_servidor` | 0 | Tope de tokens de todos los estudiantes juntos |
+| `sin_limites` | `[]` | Correos exentos de los límites |
+| `web`, `web_max_busquedas`, `web_max_paginas` | true, 5, 5 | Investigación en internet por respuesta |
+| `adjuntos_por_mensaje`, `adjunto_*_mb` | 5; 30/5/20/2 | Adjuntos del chat (PDF/imagen/Word/texto) |
+
+El consumo de cada respuesta se guarda en la tabla `ia_uso` (tokens de entrada, salida, caché y búsquedas). El primer mensaje de cada conversación cuenta ~10 000 tokens por las instrucciones y herramientas que se guardan en caché; los siguientes las reutilizan.
+
+**Adjuntos:** el clip permite elegir archivos de las materias o **subir desde el dispositivo** (también arrastrando al chat o pegando una captura). Los subidos así no se guardan en ninguna materia (tabla `chat_subidas`): PDF e imágenes van a la Files API de Anthropic; Word (`.docx`, leído aunque el servidor no tenga la extensión zip), texto y código se guardan como texto. PowerPoint, Excel y `.doc` piden convertir a PDF. Máximo 5 por mensaje.
+
+**Migraciones automáticas:** al cambiar `db/esquema.sql` o `db/esquema_lib.php`, la primera petición aplica las tablas y columnas nuevas (`migrar_si_hace_falta()` en `api/bootstrap.php`, marca en `storage/esquema.version`). No borra ni modifica datos.
 
 **Investigación web:** usa las herramientas del servidor de Anthropic `web_search_20260209` y `web_fetch_20260209` (con filtrado dinámico). Se controla en `config.php → ia`: `web` (activar/desactivar), `web_max_busquedas` y `web_max_paginas` por respuesta. Cada búsqueda tiene un coste aparte de los tokens (consulta los precios vigentes de Anthropic); si se desactiva, el asistente responde con lo que ya sabe. Las fuentes aparecen como enlaces en la respuesta y, cuando hay citas, en la lista «Fuentes».
 
